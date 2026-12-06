@@ -5,7 +5,9 @@
 //
 // One connection per address in addresses.json. Events are written to stdout as JSON
 // lines, commands are read from stdin as JSON lines:
-//   {"cmd":"submit","client":3}   submit a share for the current job of client 3
+//   {"cmd":"submit","client":3}   submit a share for the current job of client 3 (random nonce)
+//   {"cmd":"submit","client":3,"kind":"share"}   a share that is no block (needs a session difficulty below the network's)
+//   {"cmd":"submit","client":3,"kind":"block"}   a share that is a block
 //   {"cmd":"reset"}               zero the counters of the probe
 //   {"cmd":"report"}              write the counters as one "report" event
 //   {"cmd":"quit"}
@@ -38,10 +40,10 @@ const tally = (k) => { stats.replies[k] = (stats.replies[k] || 0) + 1; };
 const sha256d = (b) => crypto.createHash('sha256').update(crypto.createHash('sha256').update(b).digest()).digest();
 const swapWords = (b) => { const o = Buffer.alloc(b.length); for (let i = 0; i < b.length; i += 4) { o[i] = b[i + 3]; o[i + 1] = b[i + 2]; o[i + 2] = b[i + 1]; o[i + 3] = b[i]; } return o; };
 
-// A nonce whose header hash is above the network target: the pool can never take it for a
-// block, whatever the session difficulty is (a pool never sets it above the network's).
+// A nonce whose header hash is above the network target (wantBlock false: the pool can never take
+// it for a block) or at or below it (wantBlock true: a block).
 // Assumes no extranonce in the coinbase (coinb1 + coinb2), as the pools of this project send.
-function safeNonce(job, debug) {
+function findNonce(job, wantBlock, debug) {
     try {
         const { prevhash, cb1, cb2, branch, version, nbits, ntime } = job;
         let root = sha256d(Buffer.from(cb1 + cb2, 'hex'));
@@ -59,11 +61,12 @@ function safeNonce(job, debug) {
             const nonce = crypto.randomBytes(4);
             header.writeUInt32LE(nonce.readUInt32BE(0), 76);
             const hash = BigInt('0x' + Buffer.from(sha256d(header)).reverse().toString('hex'));
-            if (hash > target) { if (debug) debug({ header: header.toString('hex'), hash: hash.toString(16), target: target.toString(16) }); return nonce.toString('hex'); }
+            if ((hash <= target) === wantBlock) { if (debug) debug({ header: header.toString('hex'), hash: hash.toString(16), target: target.toString(16) }); return nonce.toString('hex'); }
         }
     } catch (e) { /* fall through to a random nonce */ }
     return crypto.randomBytes(4).toString('hex');
 }
+const safeNonce = (job, debug) => findNonce(job, false, debug);
 
 const emit = (o) => process.stdout.write(JSON.stringify({ t: Date.now(), ...o }) + '\n');
 const clients = [];
@@ -125,7 +128,7 @@ class Client {
                 tally(m.result === true ? 'valid' : (m.error ? m.error[1] : 'error'));
                 return;
             }
-            emit({ ev: 'submit', client: this.index, ok: m.result === true, err: m.error ? m.error[1] : null, ms: Date.now() - p.sentAt, attempts: p.attempt });
+            emit({ ev: 'submit', client: this.index, kind: p.kind, ok: m.result === true, err: m.error ? m.error[1] : null, ms: Date.now() - p.sentAt, attempts: p.attempt });
         } else if (m.id === 2 && m.result !== true) {
             emit({ ev: 'authfail', client: this.index, err: JSON.stringify(m.error) });
         }
@@ -140,11 +143,11 @@ class Client {
         setTimeout(tick, probeMs * Math.random());
     }
 
-    submit(probe = false) {
+    submit(probe = false, kind = 'plain') {
         if (!this.job) return emit({ ev: 'submit', client: this.index, ok: false, err: 'no job', ms: 0, attempts: 0 });
         const id = this.nextId++;
-        this.pending.set(id, { sentAt: Date.now(), attempt: 1, probe });
-        const nonce = probe ? safeNonce(this.job, process.env.SIM_DEBUG ? (d) => emit({ ev: 'probe', id, client: this.index, jobId: this.job.jobId, params: this.job, ...d }) : null) : crypto.randomBytes(4).toString('hex');
+        this.pending.set(id, { sentAt: Date.now(), attempt: 1, probe, kind });
+        const nonce = kind === 'block' ? findNonce(this.job, true) : kind === 'share' ? findNonce(this.job, false) : probe ? safeNonce(this.job, process.env.SIM_DEBUG ? (d) => emit({ ev: 'probe', id, client: this.index, jobId: this.job.jobId, params: this.job, ...d }) : null) : crypto.randomBytes(4).toString('hex');
         this.send(id, 'mining.submit', [`${this.address}.sim${this.index}`, this.job.jobId, '', this.job.ntime, nonce]);
     }
 }
@@ -159,7 +162,7 @@ class Client {
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const c = JSON.parse(line);
-    if (c.cmd === 'submit') clients[c.client].submit();
+    if (c.cmd === 'submit') clients[c.client].submit(false, c.kind || 'plain');
     else if (c.cmd === 'reset') { stats.replies = {}; stats.repeatedJobs = 0; stats.notifies = 0; }
     else if (c.cmd === 'report') emit({ ev: 'report', ...stats });
     else if (c.cmd === 'quit') { clients.forEach((x) => x.socket.destroy()); process.exit(0); }
