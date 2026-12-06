@@ -92,6 +92,14 @@ export class WalletRpcService implements OnModuleInit {
     // PAYOUT_INTERVAL_MINUTES between cycles, since that would defeat most of
     // the point of encrypting it in the first place.
     public async sendManySats(payouts: { address: string; amountSats: number }[]): Promise<string> {
+        const txid = await this.sendManySatsUnchecked(payouts);
+        if (typeof txid !== 'string' || !/^[0-9a-f]{64}$/i.test(txid)) {
+            throw new Error(`sendmany did not return a transaction id: ${JSON.stringify(txid)}`);
+        }
+        return txid;
+    }
+
+    private async sendManySatsUnchecked(payouts: { address: string; amountSats: number }[]): Promise<string> {
         const amounts: Record<string, string> = {};
         for (const payout of payouts) {
             amounts[payout.address] = (payout.amountSats / 1e8).toFixed(8);
@@ -180,8 +188,13 @@ export class WalletRpcService implements OnModuleInit {
     // found, still-immature blocks, which is the normal/expected state for
     // an actively mining pool, not a mismatch.
     public async getWalletTotalBalanceSats(): Promise<number> {
-        const result = await this.callRpc<{ balance: number; immature_balance: number }>('getwalletinfo');
-        return Math.round((result.balance + result.immature_balance) * 1e8);
+        // getbalances, not getwalletinfo: current nodes no longer report balances in getwalletinfo.
+        const result = await this.callRpc<{ mine: { trusted: number; untrusted_pending: number; immature: number } }>('getbalances');
+        const mine = result?.mine;
+        if (mine == null) {
+            throw new Error('getbalances returned no "mine" balances');
+        }
+        return Math.round((mine.trusted + mine.untrusted_pending + mine.immature) * 1e8);
     }
 
     private async callRpc<T>(method: string, params: unknown[] = []): Promise<T> {
@@ -192,8 +205,14 @@ export class WalletRpcService implements OnModuleInit {
             params,
         });
 
-        if (response.data.error != null) {
+        if (response.data?.error != null) {
             throw response.data.error;
+        }
+        // validateStatus accepts every status, so a failure without a JSON-RPC envelope
+        // (401 for a wrong login, an HTML error page, an empty body) must not look like
+        // an empty result: the payout would be booked as sent with no transaction.
+        if (response.status >= 400 || response.data == null || typeof response.data !== 'object' || !('result' in response.data)) {
+            throw new Error(`${method}: HTTP ${response.status} without a JSON-RPC result`);
         }
 
         return response.data.result;
