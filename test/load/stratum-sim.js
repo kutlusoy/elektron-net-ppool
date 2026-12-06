@@ -9,7 +9,7 @@
 //   {"cmd":"reset"}               zero the counters of the probe
 //   {"cmd":"report"}              write the counters as one "report" event
 //   {"cmd":"quit"}
-// With --probe-ms N every miner also sends a share with a random nonce every N ms (with
+// With --probe-ms N every miner also sends a share every N ms (with a nonce that cannot be a block, with
 // jitter) for its current job, whatever the pool has sent since. The answers are counted:
 // "Job not found" is a stale share, "Duplicate share" a duplicate, "Difficulty too low" a
 // share for a current job that missed the target (the expected answer when the session
@@ -34,6 +34,36 @@ const connectGapMs = parseInt(args.gap || '0', 10);
 const probeMs = parseInt(args['probe-ms'] || '0', 10);
 const stats = { replies: {}, repeatedJobs: 0, notifies: 0 };
 const tally = (k) => { stats.replies[k] = (stats.replies[k] || 0) + 1; };
+
+const sha256d = (b) => crypto.createHash('sha256').update(crypto.createHash('sha256').update(b).digest()).digest();
+const swapWords = (b) => { const o = Buffer.alloc(b.length); for (let i = 0; i < b.length; i += 4) { o[i] = b[i + 3]; o[i + 1] = b[i + 2]; o[i + 2] = b[i + 1]; o[i + 3] = b[i]; } return o; };
+
+// A nonce whose header hash is above the network target: the pool can never take it for a
+// block, whatever the session difficulty is (a pool never sets it above the network's).
+// Assumes no extranonce in the coinbase (coinb1 + coinb2), as the pools of this project send.
+function safeNonce(job, debug) {
+    try {
+        const { prevhash, cb1, cb2, branch, version, nbits, ntime } = job;
+        let root = sha256d(Buffer.from(cb1 + cb2, 'hex'));
+        for (const h of branch) root = sha256d(Buffer.concat([root, Buffer.from(h, 'hex')]));
+        const header = Buffer.alloc(80);
+        header.writeInt32LE(parseInt(version, 16) | 0, 0);
+        swapWords(Buffer.from(prevhash, 'hex')).copy(header, 4);
+        root.copy(header, 36);
+        header.writeUInt32LE(parseInt(ntime, 16), 68);
+        const bits = parseInt(nbits, 16);
+        header.writeUInt32LE(bits, 72);
+        const target = BigInt(bits & 0x007fffff) << BigInt(8 * (((bits >>> 24) & 0xff) - 3));
+        for (let i = 0; i < 40; i++) {
+            // The pool reads the nonce as a hexadecimal number and writes it little-endian into the header.
+            const nonce = crypto.randomBytes(4);
+            header.writeUInt32LE(nonce.readUInt32BE(0), 76);
+            const hash = BigInt('0x' + Buffer.from(sha256d(header)).reverse().toString('hex'));
+            if (hash > target) { if (debug) debug({ header: header.toString('hex'), hash: hash.toString(16), target: target.toString(16) }); return nonce.toString('hex'); }
+        }
+    } catch (e) { /* fall through to a random nonce */ }
+    return crypto.randomBytes(4).toString('hex');
+}
 
 const emit = (o) => process.stdout.write(JSON.stringify({ t: Date.now(), ...o }) + '\n');
 const clients = [];
@@ -77,7 +107,7 @@ class Client {
     onMessage(m) {
         if (m.method === 'mining.notify') {
             const [jobId, prevhash, cb1, cb2, branch, version, nbits, ntime, clean] = m.params;
-            this.job = { jobId, ntime, prevhash };
+            this.job = { jobId, ntime, prevhash, cb1, cb2, branch, version, nbits };
             stats.notifies++;
             const work = [prevhash, cb1, cb2, branch.join(','), version, nbits, ntime].join('|');
             if (this.seenWork.has(work)) stats.repeatedJobs++;
@@ -91,6 +121,7 @@ class Client {
             const p = this.pending.get(m.id);
             this.pending.delete(m.id);
             if (p.probe) {
+                if (process.env.SIM_DEBUG) emit({ ev: 'probereply', client: this.index, id: m.id, result: m.result, error: m.error });
                 tally(m.result === true ? 'valid' : (m.error ? m.error[1] : 'error'));
                 return;
             }
@@ -113,7 +144,7 @@ class Client {
         if (!this.job) return emit({ ev: 'submit', client: this.index, ok: false, err: 'no job', ms: 0, attempts: 0 });
         const id = this.nextId++;
         this.pending.set(id, { sentAt: Date.now(), attempt: 1, probe });
-        const nonce = crypto.randomBytes(4).toString('hex');
+        const nonce = probe ? safeNonce(this.job, process.env.SIM_DEBUG ? (d) => emit({ ev: 'probe', id, client: this.index, jobId: this.job.jobId, params: this.job, ...d }) : null) : crypto.randomBytes(4).toString('hex');
         this.send(id, 'mining.submit', [`${this.address}.sim${this.index}`, this.job.jobId, '', this.job.ntime, nonce]);
     }
 }
