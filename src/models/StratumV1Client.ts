@@ -28,7 +28,7 @@ import { SUBSCRIBE_SESSION_ID_BYTES } from './stratum.constants';
 import { SuggestDifficulty } from './stratum-messages/SuggestDifficultyMessage';
 import { StratumV1ClientStatistics } from './StratumV1ClientStatistics';
 import { ExternalSharesService } from '../services/external-shares.service';
-import { elektronMainnet, elektronRegtest } from '../utils/elektron-network';
+import { elektronMainnet, elektronRegtest, elektronTestnet } from '../utils/elektron-network';
 import { PplnsShareLogService } from '../ORM/pplns-shares/pplns-shares.service';
 import { RewardCalculatorService } from '../pplns/reward-calculator.service';
 import { PoolRegistryService } from '../services/pool-registry.service';
@@ -644,6 +644,8 @@ export class StratumV1Client {
 
         if (networkConfig === 'mainnet') {
             network = elektronMainnet;
+        } else if (networkConfig === 'testnet') {
+            network = elektronTestnet;
         } else if (networkConfig === 'regtest') {
             network = elektronRegtest;
         } else if (networkConfig === 'bitcoin-mainnet') {
