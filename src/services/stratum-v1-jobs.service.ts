@@ -40,16 +40,48 @@ export class StratumV1JobsService {
     // arrives at a higher height.
     private lastTemplateHeightByAddress: { [address: string]: number } = {};
 
+    // One template per coinbase address is shared by all miners that ask for it within
+    // TEMPLATE_SHARE_MS, and by all miners that ask while a fetch is in flight. The
+    // coinbase of this pool is the same for every miner (one payout wallet, no extranonce),
+    // so the UTXO attestation of the node is the same too. With full PQ blocks one
+    // getblocktemplate answer is about 7.7 MB, so one call per connected miner and block
+    // would load the node and this process with N times that.
+    private sharedTemplates: { [address: string]: { fetchedAt: number; promise: Promise<IJobTemplate> } } = {};
+    private readonly shareMs: number = Math.max(0, parseInt(process.env.TEMPLATE_SHARE_MS ?? '1000', 10) || 0);
+
     constructor(
         private readonly bitcoinRpcService: BitcoinRpcService
     ) {
+        // A new tip makes every cached template stale. This subscription is made before
+        // those of the miners, so the cache is empty when they refresh.
+        this.bitcoinRpcService.newBlock$?.subscribe(() => {
+            this.sharedTemplates = {};
+        });
     }
 
-    // Elektron Net: build a fresh job template for a specific miner payout address.
-    // The node-side UTXO attestation hash is bound to the coinbase output the node
-    // assumed at template time, so every miner needs its own `getblocktemplate`
-    // call with their `coinbaseaddress`. Shared templates can never be used.
+    // Elektron Net: build a job template for a miner payout address. The node-side UTXO
+    // attestation hash is bound to the coinbase the node assumed at template time, so the
+    // template needs the `coinbaseaddress` of the coinbase that is submitted. Miners with
+    // the same coinbase share one `getblocktemplate` call.
     public async buildTemplateFor(coinbaseAddress: string): Promise<IJobTemplate> {
+        const now = Date.now();
+        const hit = this.sharedTemplates[coinbaseAddress];
+        if (hit && now - hit.fetchedAt < this.shareMs) {
+            return hit.promise;
+        }
+        const promise = this.fetchTemplateFor(coinbaseAddress);
+        this.sharedTemplates[coinbaseAddress] = { fetchedAt: now, promise };
+        try {
+            return await promise;
+        } catch (e) {
+            if (this.sharedTemplates[coinbaseAddress]?.promise === promise) {
+                delete this.sharedTemplates[coinbaseAddress];
+            }
+            throw e;
+        }
+    }
+
+    private async fetchTemplateFor(coinbaseAddress: string): Promise<IJobTemplate> {
         const blockTemplate = await this.bitcoinRpcService.getBlockTemplate(coinbaseAddress);
 
         const currentTime = Math.floor(new Date().getTime() / 1000);

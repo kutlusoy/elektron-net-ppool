@@ -1,4 +1,4 @@
-import { BehaviorSubject, firstValueFrom } from 'rxjs';
+import { BehaviorSubject } from 'rxjs';
 
 import { MockRecording1 } from '../../test/models/MockRecording1';
 import { IMiningInfo } from '../models/bitcoin-rpc/IMiningInfo';
@@ -6,28 +6,33 @@ import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
 import { StratumV1JobsService } from './stratum-v1-jobs.service';
 
 describe('StratumV1JobsService', () => {
+    const address = 'tb1qumezefzdeqqwn5zfvgdrhxjzc5ylr39uhuxcz4';
     let miningInfo$: BehaviorSubject<IMiningInfo>;
     let bitcoinRpcService: { newBlock$: any, getBlockTemplate: jest.Mock };
     let service: StratumV1JobsService;
     let consoleLogSpy: jest.SpyInstance;
+    let height: number;
 
-    const createTemplate = (height = MockRecording1.BLOCK_TEMPLATE.height): IBlockTemplate => ({
+    const createTemplate = (h: number): IBlockTemplate => ({
         ...MockRecording1.BLOCK_TEMPLATE,
         transactions: MockRecording1.BLOCK_TEMPLATE.transactions.map(tx => ({ ...tx })),
-        height
+        height: h
     });
+    const newBlock = () => {
+        height++;
+        miningInfo$.next({ blocks: height } as IMiningInfo);
+    };
 
     beforeEach(() => {
         jest.useFakeTimers();
         jest.setSystemTime(new Date(parseInt(MockRecording1.TIME, 16) * 1000));
         consoleLogSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
 
-        miningInfo$ = new BehaviorSubject({
-            blocks: MockRecording1.BLOCK_TEMPLATE.height
-        } as IMiningInfo);
+        height = MockRecording1.BLOCK_TEMPLATE.height;
+        miningInfo$ = new BehaviorSubject({ blocks: height } as IMiningInfo);
         bitcoinRpcService = {
             newBlock$: miningInfo$.asObservable(),
-            getBlockTemplate: jest.fn((height: number) => Promise.resolve(createTemplate(height)))
+            getBlockTemplate: jest.fn(() => Promise.resolve(createTemplate(height)))
         };
         service = new StratumV1JobsService(bitcoinRpcService as any);
     });
@@ -38,7 +43,7 @@ describe('StratumV1JobsService', () => {
     });
 
     it('should create job templates from block templates', async () => {
-        const jobTemplate = await firstValueFrom(service.newMiningJob$);
+        const jobTemplate = await service.buildTemplateFor(address);
 
         expect(jobTemplate.blockData).toEqual(expect.objectContaining({
             id: '1',
@@ -49,17 +54,15 @@ describe('StratumV1JobsService', () => {
         expect(jobTemplate.merkle_branch.length).toBeGreaterThan(0);
         expect(jobTemplate.block.transactions[0].ins[0].witness[0]).toHaveLength(32);
         expect(service.getJobTemplateById('1')).toBe(jobTemplate);
+        expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledWith(address);
     });
 
     it('should clear jobs when the block height changes', async () => {
-        const firstTemplate = await firstValueFrom(service.newMiningJob$);
+        const firstTemplate = await service.buildTemplateFor(address);
         service.addJob({ jobId: 'old-job', creation: Date.now() } as any);
 
-        const nextTemplate = firstValueFrom(service.newMiningJob$);
-        miningInfo$.next({
-            blocks: MockRecording1.BLOCK_TEMPLATE.height + 1
-        } as IMiningInfo);
-        const jobTemplate = await nextTemplate;
+        newBlock();
+        const jobTemplate = await service.buildTemplateFor(address);
 
         expect(jobTemplate.blockData.clearJobs).toBe(true);
         expect(service.getJobById('old-job')).toBeUndefined();
@@ -67,59 +70,26 @@ describe('StratumV1JobsService', () => {
         expect(service.getJobTemplateById(jobTemplate.blockData.id)).toBe(jobTemplate);
     });
 
-    it('should skip identical non-clean template refreshes', async () => {
-        await firstValueFrom(service.newMiningJob$);
+    it('should keep jobs for a refresh at the same height', async () => {
+        await service.buildTemplateFor(address);
+        service.addJob({ jobId: 'job', creation: Date.now() } as any);
 
-        miningInfo$.next({
-            blocks: MockRecording1.BLOCK_TEMPLATE.height
-        } as IMiningInfo);
-
-        expect(service.latestJobTemplateId).toBe(2);
-        expect(Object.keys(service.blocks)).toHaveLength(1);
-    });
-
-    it('should emit when transaction identity changes without changing transaction count', async () => {
-        await firstValueFrom(service.newMiningJob$);
-        const emissions = [];
-        const subscription = service.newMiningJob$.subscribe(jobTemplate => {
-            emissions.push(jobTemplate);
-        });
-        await Promise.resolve();
-
-        const changedTemplate = createTemplate();
-        changedTemplate.transactions[0] = {
-            ...changedTemplate.transactions[0],
-            hash: `${changedTemplate.transactions[0].hash}-changed`
-        };
-        bitcoinRpcService.getBlockTemplate.mockResolvedValueOnce(changedTemplate);
-
-        miningInfo$.next({
-            blocks: MockRecording1.BLOCK_TEMPLATE.height
-        } as IMiningInfo);
-        await Promise.resolve();
-        await Promise.resolve();
-        subscription.unsubscribe();
-        const jobTemplate = emissions[emissions.length - 1];
+        jest.setSystemTime(Date.now() + 5000);
+        const jobTemplate = await service.buildTemplateFor(address);
 
         expect(jobTemplate.blockData.clearJobs).toBe(false);
         expect(jobTemplate.blockData.id).toBe('2');
-        expect(service.getJobTemplateById(jobTemplate.blockData.id)).toBe(jobTemplate);
+        expect(service.getJobById('job')).toBeDefined();
     });
 
     it('should age old jobs and templates after five minutes', async () => {
-        await firstValueFrom(service.newMiningJob$);
+        await service.buildTemplateFor(address);
         const oldCreation = Date.now() - (1000 * 60 * 11);
         service.jobs['old-job'] = { jobId: 'old-job', creation: oldCreation } as any;
-        service.blocks['old-template'] = {
-            blockData: { creation: oldCreation }
-        } as any;
+        service.blocks['old-template'] = { blockData: { creation: oldCreation } } as any;
 
-        jest.setSystemTime(new Date(Date.now() + (1000 * 60 * 11)));
-        const nextTemplate = firstValueFrom(service.newMiningJob$);
-        miningInfo$.next({
-            blocks: MockRecording1.BLOCK_TEMPLATE.height
-        } as IMiningInfo);
-        const jobTemplate = await nextTemplate;
+        jest.setSystemTime(Date.now() + (1000 * 60 * 11));
+        const jobTemplate = await service.buildTemplateFor(address);
 
         expect(jobTemplate.blockData.clearJobs).toBe(false);
         expect(service.getJobById('old-job')).toBeUndefined();
@@ -134,5 +104,47 @@ describe('StratumV1JobsService', () => {
 
         expect(service.getNextId()).toBe('2');
         expect(service.getJobById('1')).toEqual(expect.objectContaining({ jobId: '1' }));
+    });
+
+    describe('sharing between miners', () => {
+        it('serves many miners from one getblocktemplate call', async () => {
+            const templates = await Promise.all(Array.from({ length: 100 }, () => service.buildTemplateFor(address)));
+
+            expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledTimes(1);
+            expect(new Set(templates.map(t => t.blockData.id)).size).toBe(1);
+        });
+
+        it('asks again for another address', async () => {
+            await service.buildTemplateFor(address);
+            await service.buildTemplateFor('tb1qother');
+
+            expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledTimes(2);
+        });
+
+        it('asks again after a new block, within the sharing time', async () => {
+            await service.buildTemplateFor(address);
+            newBlock();
+            const jobTemplate = await service.buildTemplateFor(address);
+
+            expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledTimes(2);
+            expect(jobTemplate.blockData.height).toBe(height);
+        });
+
+        it('asks again once the sharing time has passed', async () => {
+            await service.buildTemplateFor(address);
+            jest.setSystemTime(Date.now() + 1500);
+            await service.buildTemplateFor(address);
+
+            expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledTimes(2);
+        });
+
+        it('does not keep a failed call', async () => {
+            bitcoinRpcService.getBlockTemplate.mockRejectedValueOnce(new Error('node down'));
+
+            await expect(service.buildTemplateFor(address)).rejects.toThrow('node down');
+            await service.buildTemplateFor(address);
+
+            expect(bitcoinRpcService.getBlockTemplate).toHaveBeenCalledTimes(2);
+        });
     });
 });
