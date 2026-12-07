@@ -8,6 +8,7 @@
 //   {"cmd":"submit","client":3}   submit a share for the current job of client 3 (random nonce)
 //   {"cmd":"submit","client":3,"kind":"share"}   a share that is no block (needs a session difficulty below the network's)
 //   {"cmd":"submit","client":3,"kind":"block"}   a share that is a block
+//   {"cmd":"probe","ms":N}      every miner sends a share every N ms from now on (after all are connected)
 //   {"cmd":"reset"}               zero the counters of the probe
 //   {"cmd":"report"}              write the counters as one "report" event
 //   {"cmd":"quit"}
@@ -33,7 +34,7 @@ const host = args.host || '127.0.0.1';
 const addresses = JSON.parse(fs.readFileSync(args.addresses, 'utf8'));
 const ua = args.ua || 'NerdMinerV2/1.0';
 const connectGapMs = parseInt(args.gap || '0', 10);
-const probeMs = parseInt(args['probe-ms'] || '0', 10);
+let probeMs = parseInt(args['probe-ms'] || '0', 10);
 const stats = { replies: {}, repeatedJobs: 0, notifies: 0 };
 const tally = (k) => { stats.replies[k] = (stats.replies[k] || 0) + 1; };
 
@@ -163,6 +164,7 @@ class Client {
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
     const c = JSON.parse(line);
     if (c.cmd === 'submit') clients[c.client].submit(false, c.kind || 'plain');
+    else if (c.cmd === 'probe') { probeMs = c.ms; clients.forEach((x) => x.startProbe()); }
     else if (c.cmd === 'reset') { stats.replies = {}; stats.repeatedJobs = 0; stats.notifies = 0; }
     else if (c.cmd === 'report') emit({ ev: 'report', ...stats });
     else if (c.cmd === 'quit') { clients.forEach((x) => x.socket.destroy()); process.exit(0); }

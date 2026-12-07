@@ -6,6 +6,13 @@ import { MinerAccountSettingsService } from '../ORM/miner-account-settings/miner
 import { BitcoinRpcService } from '../services/bitcoin-rpc.service';
 import { NotificationService } from '../services/notification.service';
 import { WalletRpcService } from '../services/wallet-rpc.service';
+import { isMaxWeightError, splitByAmount } from './payout-split';
+
+interface IPayoutCandidate {
+    minerAddress: string;
+    totalPendingSats: number;
+    maxRowId: number;
+}
 
 const DEFAULT_MIN_PAYOUT_THRESHOLD_SATS = 100000;
 const DEFAULT_PAYOUT_INTERVAL_MINUTES = 60;
@@ -47,7 +54,10 @@ export class PayoutSchedulerService implements OnModuleInit {
 
         const intervalMs = this.getIntervalMinutes() * 60 * 1000;
         setInterval(() => {
-            this.runPayoutCycle().catch(e => console.error(`PPLNS payout cycle failed: ${e?.message ?? e}`));
+            this.runPayoutCycle()
+                .catch(e => console.error(`PPLNS payout cycle failed: ${e?.message ?? e}`))
+                .then(() => this.consolidateCoins())
+                .catch(e => console.warn(`PPLNS coin consolidation failed: ${e?.message ?? e}`));
             this.reconcileSentPayouts().catch(e => console.error(`PPLNS payout reconciliation failed: ${e?.message ?? e}`));
             this.checkPoolWalletReconciliation().catch(e => console.error(`PPLNS wallet balance check failed: ${e?.message ?? e}`));
         }, intervalMs);
@@ -107,12 +117,23 @@ export class PayoutSchedulerService implements OnModuleInit {
             return;
         }
 
-        let txid: string;
-        try {
-            txid = await this.walletRpc.sendManySats(
-                candidates.map(c => ({ address: c.minerAddress, amountSats: c.totalPendingSats })),
-            );
-        } catch (e) {
+        const { sent, stuck, error } = await this.sendInBatches(candidates);
+
+        for (const { batch, txid } of sent) {
+            for (const candidate of batch) {
+                await this.payoutLedger.markSentUpTo(candidate.minerAddress, candidate.maxRowId, txid);
+            }
+
+            console.log(`PPLNS payout batch sent: txid=${txid}, miners=${batch.length}, totalLep=${batch.reduce((sum, c) => sum + c.totalPendingSats, 0)}`);
+
+            const notifyAddresses = await this.minerAccountSettings.getNotifyOnPayoutAddresses(batch.map(c => c.minerAddress));
+            await Promise.all(batch
+                .filter(c => notifyAddresses.has(c.minerAddress))
+                .map(c => this.notificationService.notifyPayoutSent(c.minerAddress, c.totalPendingSats, txid)
+                    .catch(e => console.warn(`Payout notification failed for ${c.minerAddress}: ${e?.message ?? e}`))));
+        }
+
+        if (error) {
             // Never resend on failure/timeout without confirming what happened
             // on the wallet side first (§9.3.3) — the safest default is to
             // leave the ledger rows PENDING and retry next cycle, and require
@@ -120,22 +141,90 @@ export class PayoutSchedulerService implements OnModuleInit {
             // RPC code -13 specifically means the wallet is encrypted and
             // WALLET_PASSPHRASE isn't set (or is wrong) — call that out
             // explicitly since it's the most common first-deployment mistake.
-            const hint = e?.code === -13 ? ' (wallet is encrypted — set WALLET_PASSPHRASE in .env)' : '';
-            console.error(`PPLNS payout batch failed (will retry next cycle)${hint}: ${e?.message ?? e}`);
-            return;
+            const hint = error?.code === -13 ? ' (wallet is encrypted — set WALLET_PASSPHRASE in .env)' : '';
+            console.error(`PPLNS payout batch failed (will retry next cycle)${hint}: ${error?.message ?? error}`);
         }
-
-        for (const candidate of candidates) {
-            await this.payoutLedger.markSentUpTo(candidate.minerAddress, candidate.maxRowId, txid);
+        if (stuck.length > 0) {
+            console.warn(`PPLNS payout: ${stuck.length} miner(s) need more coins than fit into one transaction (${stuck.map(c => c.minerAddress).join(', ')}); they stay pending and the wallet coins are consolidated.`);
         }
+        if (stuck.length > 0) {
+            await this.consolidateCoins(true).catch(e => console.warn(`PPLNS coin consolidation failed: ${e?.message ?? e}`));
+        }
+    }
 
-        console.log(`PPLNS payout batch sent: txid=${txid}, miners=${candidates.length}, totalLep=${candidates.reduce((sum, c) => sum + c.totalPendingSats, 0)}`);
+    // Pays the candidates in as few transactions as the wallet allows. The wallet refuses a transaction above
+    // the standard weight; the group is then split into two groups of about the same total and each is sent
+    // on its own, again and again. A miner who alone needs more coins than fit into one transaction is
+    // `stuck` (the wallet has to consolidate its coins first). An error that is not about the weight stops
+    // the run: what was sent stays sent, the rest stays pending for the next cycle.
+    private async sendInBatches(candidates: IPayoutCandidate[]): Promise<{ sent: { batch: IPayoutCandidate[]; txid: string }[]; stuck: IPayoutCandidate[]; error?: any }> {
+        const sent: { batch: IPayoutCandidate[]; txid: string }[] = [];
+        const stuck: IPayoutCandidate[] = [];
+        const queue: IPayoutCandidate[][] = [candidates];
+        while (queue.length > 0) {
+            const batch = queue.shift();
+            try {
+                const txid = await this.walletRpc.sendManySats(batch.map(c => ({ address: c.minerAddress, amountSats: c.totalPendingSats })));
+                sent.push({ batch, txid });
+            } catch (e) {
+                if (isMaxWeightError(e)) {
+                    if (batch.length > 1) {
+                        const [first, second] = splitByAmount(batch.map(c => ({ ...c, amountSats: c.totalPendingSats })));
+                        queue.unshift(first, second);
+                    } else {
+                        stuck.push(...batch);
+                    }
+                    continue;
+                }
+                return { sent, stuck, error: e };
+            }
+        }
+        return { sent, stuck };
+    }
 
-        const notifyAddresses = await this.minerAccountSettings.getNotifyOnPayoutAddresses(candidates.map(c => c.minerAddress));
-        await Promise.all(candidates
-            .filter(c => notifyAddresses.has(c.minerAddress))
-            .map(c => this.notificationService.notifyPayoutSent(c.minerAddress, c.totalPendingSats, txid)
-                .catch(e => console.warn(`Payout notification failed for ${c.minerAddress}: ${e?.message ?? e}`))));
+    // Many small coins make every payout expensive and, with post-quantum signatures, too big for one
+    // transaction. Above `PAYOUT_CONSOLIDATE_ABOVE_COINS` coins (default 200, 0 turns it off) the smallest
+    // coins are merged into one coin of the wallet, up to `PAYOUT_CONSOLIDATE_BATCH` (default 100) at a time
+    // and `PAYOUT_CONSOLIDATE_MAX_TXS` (default 3) transactions per cycle. The batch is halved while the wallet
+    // says it is too big. With `force` (a payout did not fit) it runs although the wallet is below the limit.
+    public async consolidateCoins(force = false): Promise<number> {
+        if (this.isDryRun()) {
+            return 0;
+        }
+        const above = this.getNumber('PAYOUT_CONSOLIDATE_ABOVE_COINS', 200, 0);
+        if (above === 0 && !force) {
+            return 0;
+        }
+        const batchSize = this.getNumber('PAYOUT_CONSOLIDATE_BATCH', 100, 2);
+        const maxTxs = this.getNumber('PAYOUT_CONSOLIDATE_MAX_TXS', 3, 1);
+        const coins = (await this.walletRpc.listUnspentCoins()).sort((a, b) => a.amountSats - b.amountSats);
+        const limit = force ? 1 : above;
+        let txs = 0;
+        while (coins.length > limit && coins.length > 1 && txs < maxTxs) {
+            let k = Math.min(batchSize, coins.length);
+            for (; k >= 2; k = Math.floor(k / 2)) {
+                try {
+                    const txid = await this.walletRpc.sweepCoins(coins.slice(0, k));
+                    console.log(`PPLNS consolidation: ${k} coins merged, txid=${txid}`);
+                    coins.splice(0, k);
+                    txs++;
+                    break;
+                } catch (e) {
+                    if (!isMaxWeightError(e)) {
+                        throw e;
+                    }
+                }
+            }
+            if (k < 2) {
+                break;
+            }
+        }
+        return txs;
+    }
+
+    private getNumber(key: string, fallback: number, min: number): number {
+        const configured = parseInt(this.configService.get<string>(key), 10);
+        return Number.isFinite(configured) && configured >= min ? configured : fallback;
     }
 
     public async reconcileSentPayouts(): Promise<void> {
