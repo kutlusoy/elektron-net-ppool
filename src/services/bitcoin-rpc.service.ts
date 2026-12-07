@@ -147,16 +147,16 @@ export class BitcoinRpcService implements OnModuleInit {
 
     private async loadBlockTemplate(coinbaseAddress: string) {
 
-        let blockTemplate: IBlockTemplate;
-        while (blockTemplate == null) {
-            blockTemplate = await this.callRpc<IBlockTemplate>('getblocktemplate', [
-                {
-                    rules: ['segwit'],
-                    mode: 'template',
-                    capabilities: ['serverlist', 'proposal'],
-                    coinbaseaddress: coinbaseAddress
-                }
-            ]);
+        const blockTemplate = await this.callRpc<IBlockTemplate>('getblocktemplate', [
+            {
+                rules: ['segwit'],
+                mode: 'template',
+                capabilities: ['serverlist', 'proposal'],
+                coinbaseaddress: coinbaseAddress
+            }
+        ]);
+        if (blockTemplate == null) {
+            throw new Error('getblocktemplate returned no template');
         }
 
         return blockTemplate;
@@ -218,8 +218,14 @@ export class BitcoinRpcService implements OnModuleInit {
             params
         });
 
-        if (response.data.error != null) {
+        if (response.data?.error != null) {
             throw response.data.error;
+        }
+        // validateStatus accepts every status, so a failure without a JSON-RPC envelope (401 for a
+        // wrong login, an HTML error page, an empty body) must not look like an empty result:
+        // loadBlockTemplate would ask again and again without pause.
+        if (response.status >= 400 || response.data == null || typeof response.data !== 'object' || !('result' in response.data)) {
+            throw new Error(`${method}: HTTP ${response.status} without a JSON-RPC result`);
         }
 
         return response.data.result;
