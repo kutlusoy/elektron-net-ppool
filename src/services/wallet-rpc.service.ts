@@ -170,6 +170,39 @@ export class WalletRpcService implements OnModuleInit {
         return Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_FALLBACK_FEE_RATE_SATS_PER_VB;
     }
 
+    // The confirmed, spendable coins of the wallet (immature coinbase outputs are not listed).
+    public async listUnspentCoins(): Promise<{ txid: string; vout: number; amountSats: number }[]> {
+        const result = await this.callRpc<{ txid: string; vout: number; amount: number }[]>('listunspent', [1]);
+        return (result ?? []).map(u => ({ txid: u.txid, vout: u.vout, amountSats: Math.round(u.amount * 1e8) }));
+    }
+
+    // Spends exactly these coins to one new address of the wallet itself (less the fee): many small
+    // inputs become one. Throws the node's error when the transaction would be above the standard weight.
+    public async sweepCoins(coins: { txid: string; vout: number }[]): Promise<string> {
+        const address = await this.callRpc<string>('getnewaddress', ['consolidation']);
+        const rate = this.getFallbackFeeRateSatsPerVb();
+        const unlocked = this.walletPassphrase != null;
+        if (unlocked) {
+            await this.callRpc('walletpassphrase', [this.walletPassphrase, this.walletUnlockSeconds]);
+        }
+        try {
+            const result = await this.callRpc<{ txid: string }>('sendall', [[address], null, null, rate, { inputs: coins.map(c => ({ txid: c.txid, vout: c.vout })) }]);
+            const txid = result?.txid;
+            if (typeof txid !== 'string' || !/^[0-9a-f]{64}$/i.test(txid)) {
+                throw new Error(`sendall did not return a transaction id: ${JSON.stringify(result)}`);
+            }
+            return txid;
+        } finally {
+            if (unlocked) {
+                try {
+                    await this.callRpc('walletlock', []);
+                } catch (e) {
+                    console.warn(`Failed to explicitly re-lock the wallet after a consolidation: ${e?.message ?? e}`);
+                }
+            }
+        }
+    }
+
     public async getConfirmations(txid: string): Promise<number> {
         const result = await this.callRpc<{ confirmations: number }>('gettransaction', [txid]);
         return result.confirmations ?? 0;
