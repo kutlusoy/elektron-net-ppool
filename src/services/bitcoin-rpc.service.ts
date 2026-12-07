@@ -90,7 +90,11 @@ export class BitcoinRpcService implements OnModuleInit {
             await this.pollMiningInfo();
 
         } else {
-            setInterval(this.pollMiningInfo.bind(this), 500);
+            // Without ZMQ a new block is noticed by polling; the interval is the average
+            // delay of half of it before miners get the new job (stale work in between).
+            const configured = parseInt(this.configService.get<string>('BLOCK_POLL_INTERVAL_MS'), 10);
+            const pollMs = Number.isFinite(configured) ? Math.max(50, configured) : 500;
+            setInterval(this.pollMiningInfo.bind(this), pollMs);
         }
     }
 

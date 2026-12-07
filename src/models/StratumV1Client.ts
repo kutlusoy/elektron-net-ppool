@@ -488,8 +488,9 @@ export class StratumV1Client {
             }
         }
 
-        // Elektron Net: each miner needs its own getblocktemplate call with its
-        // payout address (UTXO attestation is bound to the coinbase output).
+        // Elektron Net: the template needs the payout address of the coinbase (UTXO
+        // attestation is bound to the coinbase output); miners with the same coinbase
+        // share one getblocktemplate call (StratumV1JobsService).
         // Subscribe to the node's new-block stream and also refresh on a timer so
         // jobs don't go stale between blocks.
         this.stratumSubscription = this.bitcoinRpcService.newBlock$.subscribe(async () => {
@@ -551,7 +552,12 @@ export class StratumV1Client {
         if (!this.clientAuthorization?.address) {
             return;
         }
-        const jobTemplate = await this.stratumV1JobsService.buildTemplateFor(this.getPoolWalletAddress());
+        let jobTemplate = await this.stratumV1JobsService.buildTemplateFor(this.getPoolWalletAddress());
+        // The template is shared between miners; whether this miner has to drop its jobs
+        // depends on the height it worked on, not on who fetched the template.
+        if (!jobTemplate.blockData.clearJobs && this.currentJobTemplate?.blockData.height !== jobTemplate.blockData.height) {
+            jobTemplate = { ...jobTemplate, blockData: { ...jobTemplate.blockData, clearJobs: true } };
+        }
         if (jobTemplate.blockData.clearJobs) {
             this.miningSubmissionHashes.clear();
         }
