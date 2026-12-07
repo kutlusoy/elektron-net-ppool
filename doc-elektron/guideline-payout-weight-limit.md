@@ -4,7 +4,7 @@
 - **Date:** December 7, 2026
 - **Audience:** `elektron-net-ppool` developers, pool operators
 - **Reference implementation:** `src/pplns/payout-scheduler.service.ts` (`sendInBatches`, `consolidateCoins`), `src/pplns/payout-split.ts`, `src/services/wallet-rpc.service.ts` (`listUnspentCoins`, `sweepCoins`)
-- **See also:** `elektron-net` `doc-elektron/guideline-pq-benchmarks.md` (payout case), `doc-elektron/benchmark-results-pq-pool-load.md`, `test/functional/pool_payout_weight.py`
+- **See also:** `elektron-net` `doc-elektron/guideline-pq-benchmarks.md` (payout case), `doc-elektron/benchmark-results-pq-pool-load.md`, `test/functional/mining_pool_payout_weight.py`
 
 ---
 
@@ -29,4 +29,4 @@ The pool does not model the weight. It takes the answer of the wallet (`The inpu
 
 ## Tested
 
-`src/pplns/payout-scheduler.service.spec.ts`, `src/pplns/payout-split.spec.ts`, and against a real node `test/functional/pool_payout_weight.py` in `elektron-net` (3,360 coins of 0.01 in the pool wallet, 40 miners owed 24 coins, about 2,400 inputs): two transactions of 1,202 inputs (328,000 WU) pay the 40 miners exactly once; afterwards 800 coins are merged into one. The signatures of this chain are still normal ones, so the test shows the mechanism at the normal limit of about 1,470 inputs; with post-quantum signatures the same limit is 48 inputs and the same code splits at that size.
+`src/pplns/payout-scheduler.service.spec.ts`, `src/pplns/payout-split.spec.ts`, and against a real node `test/functional/mining_pool_payout_weight.py` in `elektron-net` (3,360 coins of 0.01 in the pool wallet, 40 miners owed 24 coins, about 2,400 inputs): two transactions of 1,202 inputs (328,000 WU) pay the 40 miners exactly once; afterwards 800 coins are merged into one. The signatures of this chain are still normal ones, so the test shows the mechanism at the normal limit of about 1,470 inputs; with post-quantum signatures the same limit is 48 inputs and the same code splits at that size.
