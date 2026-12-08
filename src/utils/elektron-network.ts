@@ -61,6 +61,7 @@ export function resolveConfiguredNetwork(configService: ConfigService): bitcoinj
     switch (networkConfig) {
         case 'mainnet':
             return elektronMainnet;
+        case 'testnet4':
         case 'testnet':
             return elektronTestnet;
         case 'regtest':
